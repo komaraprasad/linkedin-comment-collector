@@ -1,29 +1,30 @@
-# Byte-compiled / optimized / DLL files
+# Python
 __pycache__/
 *.py[cod]
-*$py.class
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
 
-# Environment variables & secrets (CRITICAL: Never commit active API tokens)
+# Secrets: never commit real tokens or passwords
 .env
-.env.local
+.env.*
+!.env.example
 
-# Databases (Local test data)
+# Local databases and dumps
 *.db
 *.db-journal
 *.db-wal
 *.db-shm
+linkedin_comment_collector/backups/
 
-# Node / Frontend builds
+# Frontend build output and dependencies
 node_modules/
-frontend/node_modules/
-frontend/dist/
-.vite-temp/
+linkedin_comment_collector/frontend/dist/
 
-# OS and IDE files
+# OS / editor
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
 *.log
-
-.neon

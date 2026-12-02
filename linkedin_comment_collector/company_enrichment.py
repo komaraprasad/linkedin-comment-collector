@@ -25,7 +25,7 @@ from typing import Optional, Tuple, Dict, List, Iterable
 
 import requests
 
-logger = logging.getLogger("leadstream.enrichment")
+logger = logging.getLogger("commentminer.enrichment")
 
 PERSONAL_EMAIL_DOMAINS = {
     "gmail.com", "googlemail.com", "yahoo.com", "yahoo.in", "yahoo.co.in", "yahoo.co.uk", "ymail.com",
@@ -62,6 +62,19 @@ LI_STATS = {"blocked": 0}
 
 
 # ---------------------------------------------------------------- email / domain helpers
+
+def primary_email(email: Optional[str]) -> Optional[str]:
+    """A stored email value may hold several ("a@gmail.com, b@acme.com"): the first company one wins."""
+    if not email:
+        return email
+    parts = [p.strip() for p in email.split(",") if "@" in p]
+    if len(parts) <= 1:
+        return parts[0] if parts else email
+    for p in parts:
+        if is_corporate_email(p):
+            return p
+    return parts[0]
+
 
 def email_domain(email: Optional[str]) -> Optional[str]:
     if not email or "@" not in email:
@@ -299,6 +312,7 @@ def resolve_company(
     """Returns verified (company_website, company_linkedin_url). Either may be None when it cannot be verified."""
     website: Optional[str] = None
     linkedin: Optional[str] = None
+    email = primary_email(email)
     corp_domain = email_domain(email) if is_corporate_email(email) else None
 
     # 1. Scraper-supplied company (Apify profile position), re-verified
@@ -363,11 +377,46 @@ def resolve_company(
     return website, linkedin
 
 
+def resolve_company_fast(
+    email: Optional[str] = None,
+    comment_text: Optional[str] = None,
+    hint_website: Optional[str] = None,
+    hint_linkedin: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Quick pass used while the user waits: no LinkedIn page requests, only DNS checks (cached).
+    Website: scraper-supplied, else corporate email domain, else a site written in the comment.
+    LinkedIn: the company page supplied by the scraper's profile data. The full resolve_company
+    pass runs afterwards in the background and fills in anything missing."""
+    email = primary_email(email)
+    corp_domain = email_domain(email) if is_corporate_email(email) else None
+    website = _clean_website(hint_website) if hint_website else None
+    if not website and corp_domain:
+        website = _clean_website(corp_domain)
+    if not website and comment_text:
+        for m in _URL_IN_TEXT_RE.finditer(_EMAIL_RE.sub(" ", comment_text)):
+            website = _clean_website(m.group(1))
+            if website:
+                break
+    slug = linkedin_company_slug(hint_linkedin)
+    linkedin = f"https://www.linkedin.com/company/{slug}" if slug else None
+
+    if email and "@" in email and not corp_domain:
+        user_head = re.split(r"[._+-]", email.strip().lower().rsplit("@", 1)[0])[0]
+        host = normalize_domain(website) or ""
+        if website and (host.startswith(user_head) or host.split(".")[0] in _PERSONAL_PROVIDER_LABELS):
+            website = None
+        li_slug = slug or ""
+        if linkedin and (li_slug.startswith(user_head) or li_slug.split("-")[0] in _PERSONAL_PROVIDER_LABELS):
+            linkedin = None
+    return website, linkedin
+
+
 def resolve_many(
-    rows: Iterable[Dict], max_workers: int = 8, time_budget_s: float = 120.0
+    rows: Iterable[Dict], max_workers: int = 8, time_budget_s: float = 120.0, fast: bool = False
 ) -> List[Tuple[Optional[str], Optional[str]]]:
     """Resolves companies for many rows in parallel (keys: email, author_headline, comment_text,
-    company_website, company_linkedin_url). Rows not finished within the time budget get (None, None)."""
+    company_website, company_linkedin_url). Rows not finished within the time budget get (None, None).
+    fast=True uses resolve_company_fast (DNS only, no LinkedIn requests)."""
     rows = list(rows)
     results: List[Tuple[Optional[str], Optional[str]]] = [(None, None)] * len(rows)
     deadline = time.monotonic() + time_budget_s
@@ -377,6 +426,13 @@ def resolve_many(
             return i, (None, None)
         r = rows[i]
         try:
+            if fast:
+                return i, resolve_company_fast(
+                    email=r.get("email"),
+                    comment_text=r.get("comment_text"),
+                    hint_website=r.get("company_website"),
+                    hint_linkedin=r.get("company_linkedin_url"),
+                )
             return i, resolve_company(
                 email=r.get("email"),
                 headline=r.get("author_headline"),

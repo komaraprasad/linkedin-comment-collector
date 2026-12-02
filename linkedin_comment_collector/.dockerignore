@@ -16,7 +16,12 @@ __pycache__
 
 # Not needed at runtime
 tests
+requirements-dev.txt
+scripts
+README.md
 .git
 .gitignore
-docker-compose.yml
 *.log
+
+# Database dumps stay on the host
+backups

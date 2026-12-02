@@ -1,7 +1,32 @@
 # Production on the AWS EC2 host (t4g = ARM64, so the image is built on the instance itself).
-# Secrets live in .env next to this file on the server (APIFY_API_TOKEN, DATABASE_URL, ...), never in git.
+# Secrets live in .env next to this file on the server (APIFY_API_TOKEN, POSTGRES_PASSWORD, ...), never in git.
 #   docker-compose -f docker-compose.prod.yml up -d --build
+#
+# The database runs on this same EC2 instance in the "db" container. Its data is kept in the
+# named volume "pgdata", so it survives container rebuilds and restarts.
+# Port 5432 is NOT published: only the app container can reach the database.
 services:
+  db:
+    image: postgres:16-alpine
+    container_name: commentminer_db
+    restart: always
+    environment:
+      - POSTGRES_DB=commentminer
+      - POSTGRES_USER=commentminer
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U commentminer -d commentminer"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   commentminer:
     build: .
     container_name: commentminer_app
@@ -9,6 +34,11 @@ services:
     env_file: .env
     environment:
       - PORT=8000
+      # Overrides any old Neon DATABASE_URL left in .env
+      - DATABASE_URL=postgresql://commentminer:${POSTGRES_PASSWORD}@db:5432/commentminer
+    depends_on:
+      db:
+        condition: service_healthy
     ports:
       - "80:8000"
     logging:
@@ -16,3 +46,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  pgdata:

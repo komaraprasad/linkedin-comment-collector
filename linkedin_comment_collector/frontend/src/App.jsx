@@ -55,6 +55,7 @@ const GENERIC_EMAIL_LABELS = GENERIC_EMAIL_DOMAINS.map(d => d.split('.')[0]);
 // Safety net for records saved by older versions, which guessed links from personal email usernames
 // (venky@gmail.com -> venky.in, linkedin.com/company/venky). New records are verified by the backend.
 const isGuessedFromPersonalEmail = (value, email) => {
+  email = primaryEmail(email);
   if (!value || !email || !email.includes('@')) return false;
   const [user, domain] = email.toLowerCase().trim().split('@');
   if (!user || !GENERIC_EMAIL_LABELS.includes((domain || '').split('.')[0])) return false;
@@ -65,6 +66,20 @@ const isGuessedFromPersonalEmail = (value, email) => {
   }
   const host = v.split('/')[0];
   return GENERIC_EMAIL_LABELS.includes(host.split('.')[0]) || host.startsWith(user.split('.')[0]);
+};
+
+// A stored email/phone may hold several values: "a@x.com, b@y.com"
+const splitValues = (v) => (v || '').split(',').map(x => x.trim()).filter(Boolean);
+const mergeValues = (a, b) => {
+  const out = [];
+  [...splitValues(a), ...splitValues(b)].forEach(x => {
+    if (!out.some(o => o.toLowerCase() === x.toLowerCase())) out.push(x);
+  });
+  return out.join(', ');
+};
+const primaryEmail = (email) => {
+  const list = splitValues(email).filter(e => e.includes('@'));
+  return list.find(e => !GENERIC_EMAIL_LABELS.includes((e.split('@')[1] || '').split('.')[0])) || list[0] || '';
 };
 
 const hostOf = (url) => url.replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
@@ -134,7 +149,6 @@ export default function App() {
 
   const [maxComments, setMaxComments] = useState(100); // 100 safe default to conserve Apify credits
   const scraperProvider = 'apify';
-  const apifyToken = localStorage.getItem('leadstream-apify-token') || '';
   const [isExtracting, setIsExtracting] = useState(false);
   const [extractStep, setExtractStep] = useState('');
   
@@ -153,6 +167,7 @@ export default function App() {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isExportDropdownOpen, setIsExportDropdownOpen] = useState(false);
   const [historyPosts, setHistoryPosts] = useState([]);
+  const [historyRuns, setHistoryRuns] = useState([]); // every fetch, including repeats of the same post
   const [toastMessage, setToastMessage] = useState(null);
   const [backendStatus, setBackendStatus] = useState('checking'); // 'healthy' | 'offline'
 
@@ -162,8 +177,7 @@ export default function App() {
 
   const copyAllEmails = () => {
     const emails = filteredComments
-      .map(c => c.email)
-      .filter(Boolean);
+      .flatMap(c => splitValues(c.email));
     const uniqueEmails = Array.from(new Set(emails));
     if (uniqueEmails.length === 0) {
       showToast('No emails found in currently filtered leads');
@@ -188,42 +202,19 @@ export default function App() {
   };
 
   const resumePollingJob = async (jobId) => {
-    const MAX_POLL_ATTEMPTS = 180; // 6 minutes max (180 * 2s)
     try {
       setIsExtracting(true);
-      setExtractStep('Checking previous extraction job status...');
-      let isDone = false;
-      let attempts = 0;
-      while (!isDone && attempts < MAX_POLL_ATTEMPTS) {
-        attempts += 1;
-        const jobRes = await fetch(`/api/jobs/${jobId}`);
-        if (!jobRes.ok) {
-          sessionStorage.removeItem('leadstream-active-job');
-          break;
-        }
-        const jobData = await jobRes.json();
-        if (jobData.message) setExtractStep(jobData.message);
-        if (jobData.status === 'COMPLETED') {
-          isDone = true;
-          sessionStorage.removeItem('leadstream-active-job');
-          const resData = jobData.result;
-          if (resData && resData.post) {
-            setCurrentPost(resData.post);
-            setComments(resData.comments || []);
-            fetchHistory();
-            showToast(`Success! Extracted ${resData.total_comments} comments.`);
-          }
-        } else if (jobData.status === 'FAILED') {
-          isDone = true;
-          sessionStorage.removeItem('leadstream-active-job');
-          showToast(`Error: ${jobData.error || 'Previous extraction job failed or was interrupted'}`);
-        } else {
-          await new Promise(r => setTimeout(r, 2000));
-        }
-      }
-      if (!isDone) {
-        sessionStorage.removeItem('leadstream-active-job');
-        showToast('Previous extraction job timed out after 6 minutes. Please start a new scrape.');
+      setExtractStep('Checking the fetch that was running...');
+      const outcome = await pollJob(jobId, { onMessage: setExtractStep });
+      sessionStorage.removeItem('leadstream-active-job');
+      if (outcome.ok) {
+        const resData = outcome.job.result || {};
+        if (resData.post) await loadPostQuiet(resData.post.id);
+        fetchHistory();
+        showToast(`Done: ${resData.total_comments || 0} comments saved.`);
+      } else {
+        showToast(`Error: ${outcome.error}`);
+        fetchHistory();
       }
     } catch {
       sessionStorage.removeItem('leadstream-active-job');
@@ -268,14 +259,91 @@ export default function App() {
 
   const fetchHistory = async () => {
     try {
-      const res = await fetch('/api/posts');
-      const data = await res.json();
+      const [postsRes, runsRes] = await Promise.all([fetch('/api/posts'), fetch('/api/runs')]);
+      const data = await postsRes.json();
       if (data && data.posts) {
         setHistoryPosts(data.posts);
-        // Keep view fresh on startup: history remains hidden until explicitly opened
+      }
+      if (runsRes.ok) {
+        const runsData = await runsRes.json();
+        setHistoryRuns(runsData.runs || []);
       }
     } catch (err) {
       console.error('Error fetching history:', err);
+    }
+  };
+
+  // Loads a post's saved comments without a toast (used for live results while a fetch is running)
+  const loadPostQuiet = async (postId) => {
+    try {
+      const res = await fetch(`/api/posts/${postId}`);
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data && data.post) {
+        setCurrentPost(data.post);
+        setComments(data.comments || []);
+      }
+      return data;
+    } catch {
+      return null;
+    }
+  };
+
+  // Polls a fetch job. While it runs, newly saved comments are shown every few seconds.
+  const pollJob = async (jobId, { live = true, onMessage } = {}) => {
+    let lastCollected = -1;
+    let lastLoad = 0;
+    for (let attempt = 0; attempt < 180; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      let job;
+      try {
+        const jobRes = await fetch(`/api/jobs/${jobId}`);
+        if (jobRes.status === 404) return { ok: false, error: 'Fetch job not found (the server may have restarted).' };
+        if (!jobRes.ok) continue;
+        job = await jobRes.json();
+      } catch {
+        continue;
+      }
+      if (job.message && onMessage) onMessage(job.message);
+      if (job.status === 'COMPLETED') return { ok: true, job };
+      if (job.status === 'FAILED') return { ok: false, error: job.error || 'Extraction job failed', job };
+      if (live && job.post_id && job.collected > 0 && job.collected !== lastCollected && Date.now() - lastLoad > 2500) {
+        lastCollected = job.collected;
+        lastLoad = Date.now();
+        await loadPostQuiet(job.post_id);
+      }
+    }
+    return { ok: false, error: 'Still running after 6 minutes. Open History later to see what was saved.' };
+  };
+
+  // Cost check before a fetch: never spend Apify credit on comments already saved without asking
+  const confirmCost = async (url) => {
+    try {
+      const res = await fetch('/api/estimate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ post_url: url, max_comments: parseInt(maxComments, 10) })
+      });
+      const est = await res.json();
+      if (!res.ok) {
+        throw new Error(typeof est.detail === 'string' ? est.detail : 'Could not check this link');
+      }
+      if (!est.will_charge) {
+        return { proceed: true, note: `Already saved: loading ${est.stored_comments} comments (no Apify charge)` };
+      }
+      if (est.stored_top_level > 0) {
+        const ok = window.confirm(
+          `This post already has ${est.stored_top_level} saved comments.\n\n` +
+          `Fetching ${est.requested} costs about $${est.estimated_cost_usd.toFixed(2)} in Apify credit, ` +
+          `and about $${est.repaid_cost_usd.toFixed(2)} of that pays again for the ${Math.min(est.stored_top_level, est.requested)} comments you already have ` +
+          `(Apify cannot skip them). At most ${est.new_comments_max} new comments can be added.\n\nContinue?`
+        );
+        return { proceed: ok, note: ok ? `Fetching (about $${est.estimated_cost_usd.toFixed(2)} Apify)` : '' };
+      }
+      return { proceed: true, note: `Fetching up to ${est.requested} comments (about $${est.estimated_cost_usd.toFixed(2)} Apify)` };
+    } catch (err) {
+      showToast(`Error: ${err.message}`);
+      return { proceed: false, note: '' };
     }
   };
 
@@ -316,16 +384,11 @@ export default function App() {
     if (postId === 'combined') {
       return loadCombinedView();
     }
-    try {
-      const res = await fetch(`/api/posts/${postId}`);
-      const data = await res.json();
-      if (data && data.post) {
-        setCurrentPost(data.post);
-        setComments(data.comments || []);
-        setIsHistoryOpen(false);
-        showToast(`Loaded "${data.post.title || 'Post'}" (${data.total_comments} comments)`);
-      }
-    } catch {
+    const data = await loadPostQuiet(postId);
+    if (data && data.post) {
+      setIsHistoryOpen(false);
+      showToast(`Loaded "${data.post.title || 'Post'}" (${data.total_comments} comments)`);
+    } else {
       showToast('Failed to load post data');
     }
   };
@@ -441,18 +504,17 @@ export default function App() {
 
       setIsExtracting(true);
       setBatchProgress(null);
-      setExtractStep('Connecting to Apify Actor Cloud Engine...');
-
-      const stepTimer1 = setTimeout(() => {
-        setExtractStep('Scraping 500+ comments, headlines & reactions via Apify...');
-      }, 3000);
-
-      const stepTimer2 = setTimeout(() => {
-        setExtractStep('Enriching company websites, LinkedIn profiles & persisting to SQLite...');
-      }, 8000);
+      setExtractStep('Checking saved data and cost...');
 
       try {
-        // Enqueue background extraction task to prevent 504 timeouts on cloud proxies
+        const cost = await confirmCost(cleanUrl);
+        if (!cost.proceed) {
+          showToast('Fetch cancelled. No Apify credit was used.');
+          return;
+        }
+        setExtractStep(cost.note || 'Starting the LinkedIn scraper...');
+
+        // Background job: the scraper saves comments as they arrive and the table fills in live
         const res = await fetch('/api/extract/async', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -460,57 +522,31 @@ export default function App() {
             post_url: cleanUrl,
             max_comments: parseInt(maxComments, 10),
             provider: scraperProvider,
-            apify_token: apifyToken.trim() || undefined
+            force_refresh: false
           })
         });
-
-        clearTimeout(stepTimer1);
-        clearTimeout(stepTimer2);
-
         const data = await res.json();
         if (!res.ok) {
-          const detailMsg = typeof data.detail === 'string' ? data.detail : 'Failed to start extraction task';
-          throw new Error(detailMsg);
+          throw new Error(typeof data.detail === 'string' ? data.detail : 'Failed to start the fetch');
         }
 
         const jobId = data.job_id;
         sessionStorage.setItem('leadstream-active-job', jobId);
-        setExtractStep('Scraping comments and identifying commenters...');
-
-        // Poll job status until completion with a 6-minute safety bound
-        let isDone = false;
-        let pollAttempts = 0;
-        const MAX_POLL_ATTEMPTS = 180;
-        while (!isDone && pollAttempts < MAX_POLL_ATTEMPTS) {
-          pollAttempts += 1;
-          await new Promise(r => setTimeout(r, 2000));
-          const jobRes = await fetch(`/api/jobs/${jobId}`);
-          if (!jobRes.ok) continue;
-          const jobData = await jobRes.json();
-          if (jobData.message) setExtractStep(jobData.message);
-
-          if (jobData.status === 'COMPLETED') {
-            isDone = true;
-            sessionStorage.removeItem('leadstream-active-job');
-            const resData = jobData.result;
-            setCurrentPost(resData.post);
-            setComments(resData.comments || []);
-            fetchHistory();
-            showToast(`Success! Extracted ${resData.total_comments} comments.`);
-          } else if (jobData.status === 'FAILED') {
-            isDone = true;
-            sessionStorage.removeItem('leadstream-active-job');
-            throw new Error(jobData.error || 'Extraction job failed');
-          }
+        const outcome = await pollJob(jobId, { onMessage: setExtractStep });
+        sessionStorage.removeItem('leadstream-active-job');
+        if (!outcome.ok) {
+          throw new Error(outcome.error);
         }
-        if (!isDone) {
-          sessionStorage.removeItem('leadstream-active-job');
-          throw new Error('Extraction timed out after 6 minutes. Please retry with a smaller limit.');
-        }
+        const resData = outcome.job.result || {};
+        if (resData.post) await loadPostQuiet(resData.post.id);
+        fetchHistory();
+        const secs = resData.timings && resData.timings.total_ms ? ` in ${Math.round(resData.timings.total_ms / 1000)}s` : '';
+        showToast(resData.reused
+          ? `Loaded ${resData.total_comments} saved comments (no Apify charge).`
+          : `Done: ${resData.total_comments} comments saved${secs}.`);
       } catch (err) {
-        clearTimeout(stepTimer1);
-        clearTimeout(stepTimer2);
         showToast(`Error: ${typeof err === 'object' && err.message ? err.message : String(err)}`);
+        fetchHistory();
       } finally {
         setIsExtracting(false);
         setExtractStep('');
@@ -532,8 +568,7 @@ export default function App() {
       });
 
       const completed = [];
-      let latestPost = null;
-      let latestComments = [];
+      let latestPostId = null;
 
       for (let i = 0; i < targetUrls.length; i++) {
         const url = targetUrls[i];
@@ -543,73 +578,47 @@ export default function App() {
           currentUrl: url,
           completed: [...completed]
         });
-        setExtractStep(`Scraping post ${i + 1} of ${targetUrls.length}...`);
+        setExtractStep(`Post ${i + 1} of ${targetUrls.length}: checking saved data and cost...`);
 
         try {
+          const cost = await confirmCost(url);
+          if (!cost.proceed) {
+            completed.push({ url, success: false, error: 'Skipped (no Apify credit used)' });
+            continue;
+          }
           const res = await fetch('/api/extract/async', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               post_url: url,
               max_comments: parseInt(maxComments, 10),
-              provider: scraperProvider,
-              apify_token: apifyToken.trim() || undefined
+              provider: scraperProvider
             })
           });
 
           const data = await res.json();
           if (!res.ok) {
-            completed.push({
-              url,
-              success: false,
-              error: data.detail || 'Failed to enqueue job'
-            });
+            completed.push({ url, success: false, error: data.detail || 'Failed to start the fetch' });
             continue;
           }
 
-          const jobId = data.job_id;
-          let isJobDone = false;
-          let batchPollAttempts = 0;
-          const MAX_BATCH_POLLS = 180;
-          while (!isJobDone && batchPollAttempts < MAX_BATCH_POLLS) {
-            batchPollAttempts += 1;
-            await new Promise(r => setTimeout(r, 2000));
-            const jobRes = await fetch(`/api/jobs/${jobId}`);
-            if (!jobRes.ok) continue;
-            const jobData = await jobRes.json();
-            if (jobData.status === 'COMPLETED') {
-              isJobDone = true;
-              const resData = jobData.result;
-              completed.push({
-                url,
-                success: true,
-                total_comments: resData.total_comments || 0,
-                title: resData.post?.title || url
-              });
-              latestPost = resData.post;
-              latestComments = resData.comments || [];
-            } else if (jobData.status === 'FAILED') {
-              isJobDone = true;
-              completed.push({
-                url,
-                success: false,
-                error: jobData.error || 'Scraping failed'
-              });
-            }
-          }
-          if (!isJobDone) {
+          const outcome = await pollJob(data.job_id, {
+            onMessage: (m) => setExtractStep(`Post ${i + 1} of ${targetUrls.length}: ${m}`)
+          });
+          if (outcome.ok) {
+            const resData = outcome.job.result || {};
             completed.push({
               url,
-              success: false,
-              error: 'Timed out after 6 minutes'
+              success: true,
+              total_comments: resData.total_comments || 0,
+              title: resData.post?.title || url
             });
+            latestPostId = resData.post?.id || latestPostId;
+          } else {
+            completed.push({ url, success: false, error: outcome.error });
           }
         } catch (err) {
-          completed.push({
-            url,
-            success: false,
-            error: err.message
-          });
+          completed.push({ url, success: false, error: err.message });
         }
       }
 
@@ -620,11 +629,10 @@ export default function App() {
       const successCount = completed.filter(c => c.success).length;
       if (successCount > 1) {
         await loadCombinedView();
-      } else if (latestPost) {
-        setCurrentPost(latestPost);
-        setComments(latestComments);
+      } else if (latestPostId) {
+        await loadPostQuiet(latestPostId);
       }
-      showToast(`Batch completed: ${successCount} of ${targetUrls.length} posts scraped successfully.`);
+      showToast(`Batch completed: ${successCount} of ${targetUrls.length} posts fetched.`);
       setIsExtracting(false);
       setExtractStep('');
     }
@@ -682,8 +690,8 @@ export default function App() {
         if (item.comment_text && !existing.allComments.includes(item.comment_text)) {
           existing.allComments.push(item.comment_text);
         }
-        if (!existing.email && item.email) existing.email = item.email;
-        if (!existing.phone && item.phone) existing.phone = item.phone;
+        existing.email = mergeValues(existing.email, item.email);
+        existing.phone = mergeValues(existing.phone, item.phone);
         if (!existing.author_headline && item.author_headline) existing.author_headline = item.author_headline;
         if (!existing.company_website && item.company_website) existing.company_website = item.company_website;
         if (!existing.company_linkedin_url && item.company_linkedin_url) existing.company_linkedin_url = item.company_linkedin_url;
@@ -772,7 +780,7 @@ export default function App() {
           >
             <History size={13} />
             <span className="history-btn-text">History</span>
-            <span className="history-count-badge">{historyPosts.length}</span>
+            <span className="history-count-badge">{historyRuns.length}</span>
           </button>
 
           <button
@@ -1089,7 +1097,7 @@ export default function App() {
               <div className="kpi-num"><CountUp value={stats.emailsCount} /></div>
               <div className="kpi-subtext">
                 <span style={{ color: 'var(--accent-text)', fontWeight: 600 }}>
-                  {stats.emailsCount > 0 ? `${stats.emailsCount} verified leads` : 'Enrichment active'}
+                  {stats.emailsCount > 0 ? `${stats.emailsCount} comments with an email` : 'No emails yet'}
                 </span>
               </div>
             </div>
@@ -1285,7 +1293,7 @@ export default function App() {
                   checked={excludeAuthorReplies}
                   onChange={(e) => setExcludeAuthorReplies(e.target.checked)}
                 />
-                Exclude author replies
+                Hide replies
               </label>
 
               <label className="custom-checkbox">
@@ -1653,7 +1661,7 @@ export default function App() {
             </div>
 
             <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1.2rem' }}>
-              Past LinkedIn posts collected into your database. Click any run to review without re-scraping.
+              Every fetch you ran, newest first, including repeats of the same post. Click one to open its saved comments (no Apify charge).
             </p>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
@@ -1686,7 +1694,7 @@ export default function App() {
                       View all {historyPosts.length} posts together with unified vendor deduplication
                     </div>
                     <a
-                      href={`/api/export/combined${deduplicateAuthors ? '?deduplicate_authors=true' : ''}`}
+                      href={buildExportUrl('combined', 'csv')}
                       download
                       onClick={(e) => e.stopPropagation()}
                       className="history-item-download-btn"
@@ -1698,53 +1706,66 @@ export default function App() {
                   </div>
                 </div>
               )}
-              {historyPosts.length === 0 ? (
+              {historyRuns.length === 0 ? (
                 <div style={{ textAlign: 'center', padding: '3rem 1rem', color: 'var(--text-muted)' }}>
-                  No past collection runs found.
+                  No fetches yet.
                 </div>
               ) : (
-                historyPosts.map((post) => (
-                  <div
-                    key={post.id}
-                    onClick={() => loadPost(post.id)}
-                    style={{
-                      background: currentPost && currentPost.id === post.id ? 'var(--accent-subtle)' : 'var(--bg-surface)',
-                      border: currentPost && currentPost.id === post.id ? '1px solid var(--accent-border)' : '1px solid var(--border-color)',
-                      borderRadius: 'var(--radius-md)',
-                      padding: '1rem',
-                      cursor: 'pointer',
-                      transition: 'all 0.2s ease',
-                      position: 'relative'
-                    }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
-                      <div style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)', maxWidth: '340px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {post.title || post.canonical_url || 'LinkedIn Post'}
+                historyRuns.map((run) => {
+                  const failed = run.status === 'FAILED';
+                  const running = run.status === 'IN_PROGRESS' || run.status === 'QUEUED';
+                  const cost = run.from_saved_data
+                    ? 'Saved data, $0'
+                    : (typeof run.est_cost_usd === 'number' ? `Apify about $${run.est_cost_usd.toFixed(2)}` : 'Apify');
+                  const when = run.created_at ? new Date(String(run.created_at).replace(' ', 'T') + (String(run.created_at).includes('Z') || String(run.created_at).includes('+') ? '' : 'Z')).toLocaleString() : '';
+                  const isActive = currentPost && currentPost.id === run.post_id;
+                  return (
+                    <div
+                      key={run.id}
+                      onClick={() => run.post_id && run.post_total_comments > 0 && loadPost(run.post_id)}
+                      style={{
+                        background: isActive ? 'var(--accent-subtle)' : 'var(--bg-surface)',
+                        border: isActive ? '1px solid var(--accent-border)' : '1px solid var(--border-color)',
+                        borderRadius: 'var(--radius-md)',
+                        padding: '0.85rem 1rem',
+                        cursor: run.post_total_comments > 0 ? 'pointer' : 'default',
+                        transition: 'all 0.2s ease'
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
+                        <div style={{ fontWeight: 700, fontSize: '0.88rem', color: 'var(--text-primary)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {run.post_title || run.post_url || 'LinkedIn post'}
+                        </div>
+                        {run.post_id && run.post_total_comments > 0 && (
+                          <a
+                            href={buildExportUrl(run.post_id, 'csv')}
+                            download
+                            onClick={(e) => e.stopPropagation()}
+                            className="history-item-download-btn"
+                            title="Download this post's comments as CSV"
+                          >
+                            <Download size={12} />
+                            <span>CSV</span>
+                          </a>
+                        )}
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                        <a
-                          href={`/api/export/${post.id}${deduplicateAuthors ? '?deduplicate_authors=true' : ''}`}
-                          download
-                          onClick={(e) => e.stopPropagation()}
-                          className="history-item-download-btn"
-                          title="Directly download this post CSV"
-                        >
-                          <Download size={12} />
-                          <span>CSV</span>
-                        </a>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.35rem 0.9rem', marginTop: '0.5rem', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                        <span style={{ color: failed ? 'var(--danger, #b42318)' : 'var(--accent-text)', fontWeight: 600 }}>
+                          {failed ? 'Failed' : running ? 'Running…' : `${run.total_collected_comments || 0} comments`}
+                        </span>
+                        <span>Limit {run.total_expected_comments || '–'}</span>
+                        <span>{cost}</span>
+                        {typeof run.total_ms === 'number' && <span>{Math.max(1, Math.round(run.total_ms / 1000))}s</span>}
+                        <span>{when}</span>
                       </div>
+                      {failed && run.error_message && (
+                        <div style={{ marginTop: '0.4rem', fontSize: '0.74rem', color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={run.error_message}>
+                          {run.error_message}
+                        </div>
+                      )}
                     </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginTop: '0.6rem', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                      <span style={{ color: 'var(--accent-text)', fontWeight: 600 }}>
-                        {post.total_comments_count} comments
-                      </span>
-                      <span>
-                        {post.updated_at ? new Date(post.updated_at).toLocaleString() : ''}
-                      </span>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

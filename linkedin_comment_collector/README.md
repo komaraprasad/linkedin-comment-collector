@@ -1,256 +1,130 @@
-# CommentMiner — LinkedIn Comment Intelligence & Lead Extraction Hub
+# CommentMiner
 
-A high-performance, 100% free, and open-source enterprise platform for collecting, analyzing, categorizing, and exporting leads from LinkedIn post comments and nested discussions.
+CommentMiner turns the comments on a LinkedIn post into a lead list. Paste a post link (or upload a file of links), and it collects the commenters, pulls out any emails and phone numbers they wrote, works out their company website and LinkedIn page, and lets you filter, review and export the result as CSV or Excel.
 
----
+Comments are fetched through the [Apify](https://apify.com) actor `harvestapi/linkedin-post-comments`, which bills **$0.002 per comment**. The app is built to never pay twice for the same data.
 
-## 1. Key Capabilities & Architectural Highlights
+## Features
 
-- **100% Free & Open-Source Engine (No Paid API Keys):**
-  - Powered by local headless Chromium via Playwright (`playwright_scraper.py`).
-  - Completely eliminates paid third-party dependencies (e.g. Apify actors) and recurring monthly compute costs.
-  - Unlimited scraping capacity at **$0.00 cost forever**.
-- **High-Speed Execution (5–15 Seconds):**
-  - Optimized non-blocking extraction pipeline with in-memory corporate domain resolution and caching (`_COMPANY_WEBSITE_CACHE`, `_COMPANY_LINKEDIN_CACHE`).
-  - Instant redirect validation prevents hanging on expired short links or login walls.
-- **Smart Cumulative Boundary Expansion:** Fetch comments across multiple runs without data loss. Subsequent scrapes automatically calculate existing database records and expand the fetch limit:
-  $$\text{target\_scrape\_limit} = \text{existing\_in\_db} + \text{requested\_batch}$$
-  New comments are inserted via `INSERT OR IGNORE` (`UNIQUE(post_id, source_comment_id)`), ensuring 100% idempotency with zero duplicate records.
-- **Automated Contact & Company Enrichment:**
-  - Extracts emails and phone numbers directly from comment bodies using RFC-compliant pattern matchers.
-  - Automatically identifies and formats official **Company Websites** and **Company LinkedIn Pages** from email domains and headlines.
-- **Vendor & Lead Deduplication:**
-  - **Unique Vendors Only**: Aggregates repeat commenters into unique lead entities with consolidated comment counts and unified outreach profiles.
-  - **Exclude Author Replies**: Separates original audience leads from post creator follow-ups.
-- **SSRF Protection & URL Normalization:** Strict domain verification restricts traffic exclusively to authorized LinkedIn hosts (`linkedin.com`, `lnkd.in`), safely unrolling short links while blocking loopback (`127.0.0.1`, `localhost`) and private subnets.
-- **Executive React 19 + Vite UI (Port 3000):**
-  - Executive KPI metric cards with live conversion metrics (Unique ratio %, Verified emails, Direct dials).
-  - High-density sticky table header with interactive row hover and high-contrast dark/light mode typography.
-  - **Interactive Lead Detail Drawer**: Click any commenter to inspect their full bio, uncropped comments, and instant contact copy tools.
-  - **1-Click "Copy Emails"**: Copies all filtered emails to clipboard with a single click.
-  - Multi-post dataset switcher and aggregated combined views.
-- **Outreach-Ready CSV Exports:** Instant downloads formatted with clean columns (`Lead Name`, `LinkedIn Profile`, `Headline`, `Email`, `Company Website`, `Company LinkedIn Link`, `Phone`, `Comment Text`).
+- **Single or batch fetch**: one link, or up to 25 links at once (paste or upload `.txt`, `.csv`, `.xlsx`, `.xls`, `.docx`, `.pdf`). Full links and `lnkd.in` short links are both accepted.
+- **Live results**: comments appear on screen while the fetch is still running; 100 comments typically arrive in about 45 seconds.
+- **Credit protection**:
+  - Fetching a post again with the same or smaller limit is served from the database at no cost.
+  - A post whose comments were all collected is never paid for again.
+  - Before any fetch that would pay again for comments already saved, the app shows the cost and asks for confirmation (`/api/estimate`).
+  - Every Apify run has a hard cost cap; if it is hit, the comments already paid for are kept.
+- **Contact extraction**: every email and phone number written in a comment, including obfuscated forms such as `john [at] acme [dot] com`, with guards against false positives (dates, order numbers, IDs).
+- **Company detection**: company website and LinkedIn page from a corporate email domain, the commenter's headline or a site mentioned in the comment. Values are verified (DNS / LinkedIn page) and never guessed from personal email addresses. A fast pass runs during the fetch; a thorough pass fills in the rest in the background.
+- **Review tools**: search, "contacts only", hide replies, group by person (merges a person's comments, emails and phones), lead detail drawer, copy all emails.
+- **History**: every fetch is listed, including repeats of the same post, with its cost and status.
+- **CSV / Excel export**: per post or combined across posts, with the same filters as the screen, one row per comment or one per person. Cells are protected against spreadsheet formula injection.
 
----
+## Architecture
 
-## 2. Project Directory Structure
+```
+Browser (React 19 + Vite)  ──►  FastAPI (api_server.py)  ──►  Apify actor
+                                     │
+                                     ├── collector_service.py   fetch, reuse decision, save, background enrichment
+                                     ├── apify_scraper.py       Apify run (streaming), cost cap, result normalisation
+                                     ├── company_enrichment.py  company website / LinkedIn resolution
+                                     ├── contact_extraction.py  email and phone parsing
+                                     └── db_manager.py          SQLite (local) / PostgreSQL (production)
+```
 
-```text
+Fetches run as background jobs: the browser starts one with `POST /api/extract/async` and polls `GET /api/jobs/{id}`, reloading the comments as they are saved.
+
+### Data model
+
+| Table | Purpose |
+|---|---|
+| `posts` | One row per LinkedIn post (`canonical_url` is unique) |
+| `comments` | Comments and replies; `UNIQUE(post_id, source_comment_id)` prevents duplicates |
+| `collection_runs` | One row per fetch: status, counts, cost estimate, whether it was served from saved data |
+
+### API
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/health` | Health check (always open) |
+| POST | `/api/estimate` | Cost preview for a fetch |
+| POST | `/api/extract/async` | Start a fetch job |
+| GET | `/api/jobs/{job_id}` | Job progress |
+| POST | `/api/extract` | Fetch and wait for the result |
+| POST | `/api/extract-batch` | Start fetches for up to 25 links |
+| POST | `/api/parse-links` | Read links from an uploaded file |
+| GET | `/api/posts`, `/api/posts/{id}`, `/api/posts/combined` | Saved posts and comments |
+| GET | `/api/runs` | Fetch history |
+| GET | `/api/export/{post_id}` | CSV or Excel export (`all` for every post) |
+| DELETE | `/api/posts/{id}`, `/api/posts` | Delete one post / all data (needs `X-Admin-Token` when `ADMIN_API_TOKEN` is set) |
+
+## Project layout
+
+```
 linkedin_comment_collector/
-├── api_server.py             # FastAPI backend (REST API & static web serving)
-├── collector_service.py      # Core business logic: lead parsing, domain resolution, SQLite WAL batch writes
-├── playwright_scraper.py     # 100% Free open-source Playwright browser scraper engine
-├── db_manager.py             # SQLite schema & database connection management (WAL mode enabled)
-├── comments.db               # SQLite database (persists posts, comments & collection runs)
-├── dashboard.py              # Streamlit analytics dashboard (Port 8501)
-├── requirements.txt          # Python backend dependencies
-├── pyproject.toml            # Project packaging metadata
-├── Dockerfile                # Production container definition
-├── docker-compose.yml        # Multi-service container orchestration
-├── .env.example              # Environment variables template
-├── README.md                 # Complete system documentation
-│
-├── frontend/                 # Modern React 19 + Vite Dashboard (Port 3000)
-│   ├── src/
-│   │   ├── App.jsx           # Main application view with Lead Drawer, KPI Cards & Filters
-│   │   ├── index.css         # Minimalist enterprise design system (Dark & Light theme tokens)
-│   │   └── main.jsx          # React DOM entrypoint
-│   ├── index.html            # Vite HTML template
-│   ├── package.json          # Frontend dependencies
-│   └── vite.config.js        # Vite build and proxy configuration
-│
-├── tests/                    # Automated Test Suite (100% passing)
-│   ├── test_production.py    # Unit & integration regression tests
-│   ├── test_company_detection.py # Domain & company LinkedIn resolution tests
-│   └── __init__.py
-│
-└── web/                      # FastAPI Static Web Assets (Port 8000)
-    └── index.html            # Standalone single-file UI fallback
+├── api_server.py              FastAPI app: routes, background jobs, CSV export, sign-in
+├── collector_service.py       Fetch pipeline and persistence
+├── apify_scraper.py           Apify client wrapper
+├── company_enrichment.py      Company website / LinkedIn detection
+├── contact_extraction.py      Email and phone parsing
+├── db_manager.py              Database connection and schema
+├── frontend/                  React dashboard (src/App.jsx, src/index.css)
+├── tests/                     Unit and integration tests (no Apify credit used)
+├── scripts/                   Server scripts: database backup/restore, in-place deploy
+├── Dockerfile                 Builds the dashboard and the API into one image
+├── docker-compose.prod.yml    Production: app + PostgreSQL on one host
+├── requirements.txt           Runtime dependencies
+├── requirements-dev.txt       Test and lint tools
+└── .env.example               All settings, with defaults
 ```
 
----
+## Running locally
 
-## 3. Database Schema (`comments.db`)
+Requirements: Python 3.11+, Node.js 20+.
 
-Managed natively via `db_manager.py` with SQLite WAL mode enabled (`PRAGMA journal_mode=WAL;` and `PRAGMA busy_timeout=30000;`).
-
-### `posts`
-| Column | Type | Description |
-|---|---|---|
-| `id` | TEXT (PK) | Unique UUID identifier |
-| `canonical_url` | TEXT (UNIQUE) | Query-stripped normalized LinkedIn URL |
-| `original_url` | TEXT | Raw submitted post link |
-| `urn` | TEXT | LinkedIn Activity/Share URN (`urn:li:activity:...`) |
-| `title` | TEXT | Post headline or slug |
-| `author_name` | TEXT | Post author name |
-| `author_url` | TEXT | Post author profile URL |
-| `total_comments_count` | INTEGER | Total collected comments in database |
-| `last_collected_at` | TEXT | ISO timestamp of most recent collection |
-| `created_at` / `updated_at`| TEXT | Audit timestamps |
-
-### `comments`
-| Column | Type | Description |
-|---|---|---|
-| `id` | TEXT (PK) | Unique UUID identifier |
-| `post_id` | TEXT (FK) | Reference to `posts(id)` (ON DELETE CASCADE) |
-| `source_comment_id` | TEXT | LinkedIn unique comment ID/URN |
-| `parent_comment_id` | TEXT (FK) | Reference to parent comment (NULL for top-level) |
-| `parent_source_id` | TEXT | Source ID of parent comment |
-| `comment_text` | TEXT | Cleaned comment body |
-| `author_name` | TEXT | Commenter full name |
-| `author_profile_url` | TEXT | Commenter LinkedIn profile URL |
-| `author_headline` | TEXT | Job title / headline |
-| `author_avatar_url` | TEXT | Profile picture URL |
-| `email` | TEXT | Extracted lead email address (or NULL) |
-| `phone` | TEXT | Extracted lead phone number (or NULL) |
-| `company_website` | TEXT | Official company domain or website |
-| `company_linkedin_url` | TEXT | Official LinkedIn company page link |
-| `reaction_count` | INTEGER | Likes and reactions count |
-| `depth` | INTEGER | Thread depth (0 = top-level, 1+ = reply) |
-| `commented_at` | TEXT | Comment timestamp |
-
-*Constraint:* `UNIQUE(post_id, source_comment_id)` prevents comment duplication across multiple collection passes.
-
-### `collection_runs`
-| Column | Type | Description |
-|---|---|---|
-| `id` | TEXT (PK) | Unique collection run UUID |
-| `post_id` | TEXT | Target post ID |
-| `status` | TEXT | `IN_PROGRESS`, `COMPLETED`, `FAILED` |
-| `provider_name` | TEXT | Extraction engine (`playwright` or `direct`) |
-| `total_expected_comments` | INTEGER | Target comment count requested |
-| `total_collected_comments` | INTEGER | Actual comments successfully persisted |
-| `error_message` | TEXT | Failure details if run encounters an error |
-
----
-
-## 4. REST API Reference
-
-Interactive Swagger documentation is available at `http://127.0.0.1:8000/docs`.
-
-### Extract Leads & Collect Comments
-`POST /api/extract`
-
-Initiates collection via the free local Playwright engine, enriches contact details, and persists into SQLite.
-
-**Request Body:**
-```json
-{
-  "post_url": "https://www.linkedin.com/posts/username_post-title-activity-7123456789012345678-abcd",
-  "max_comments": 100
-}
-```
-
-**Response (200 OK):**
-```json
-{
-  "success": true,
-  "post": {
-    "id": "220771d6-9007-45c8-a3cd-ee129f13a27e",
-    "title": "Post Title",
-    "canonical_url": "https://www.linkedin.com/feed/update/urn:li:activity:7123456789012345678",
-    "total_comments_count": 35
-  },
-  "total_comments": 35,
-  "comments": [...]
-}
-```
-
-### List All Collected Posts
-`GET /api/posts`
-
-Returns summary of all past collection runs stored in the database.
-
-### Retrieve Post & Categorized Comments
-`GET /api/posts/{post_id}`
-
-Retrieves full metadata and comment list for a specific post.
-
-### Export Clean Outreach CSV
-`GET /api/export/{post_id}?deduplicate_authors=true`
-
-Downloads an outreach-ready CSV file. When `deduplicate_authors=true`, repeat commenters are aggregated into a single row.
-
-### Health Check
-`GET /api/health`
-
-Returns engine status and timestamp:
-```json
-{
-  "status": "healthy",
-  "engine": "CommentMiner",
-  "version": "2.0.0"
-}
-```
-
----
-
-## 5. Quickstart & Local Setup
-
-### 1. Install Dependencies
 ```bash
-# Python backend dependencies
-pip install -r requirements.txt
+cd linkedin_comment_collector
+cp .env.example .env              # set APIFY_API_TOKEN
+pip install -r requirements-dev.txt
+uvicorn api_server:app --port 8000
 
-# Install Playwright browser binaries
-playwright install chromium
-
-# React frontend dependencies
+# in a second terminal
 cd frontend
-npm install
-cd ..
+npm ci
+npm run dev                       # http://localhost:3000 (proxies /api to port 8000)
 ```
 
-### 2. Configure Environment (Optional)
-The system runs 100% free with zero configuration. An optional `LINKEDIN_LI_AT` cookie can be provided if you wish to scrape deep comments on restricted posts:
-```env
-# Optional: Burner LinkedIn session cookie for deep authenticated scraping
-LINKEDIN_LI_AT=
-```
+Without `DATABASE_URL`, data is stored in a local SQLite file (`comments.db`).
 
-### 3. Launch Services
+## Tests
 
-#### Start FastAPI Backend (Port 8000)
 ```bash
-python -m uvicorn api_server:app --host 127.0.0.1 --port 8000 --reload
+cd linkedin_comment_collector
+python -m pytest
 ```
-- API & Docs: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
-- Standalone HTML UI: [http://127.0.0.1:8000/](http://127.0.0.1:8000/)
 
-#### Start React + Vite Frontend (Port 3000)
+The tests mock Apify, so they use no credit. `test_production.py::test_04` reads a public LinkedIn page and needs internet access.
+
+## Production deployment
+
+The production stack is `docker-compose.prod.yml`: the app container (port 80 → 8000) and a PostgreSQL 16 container whose data lives in the `pgdata` volume. Both containers use `restart: always`, so they come back by themselves after the server restarts.
+
 ```bash
-cd frontend
-npm run dev
-```
-- Dashboard: [http://localhost:3000](http://localhost:3000)
-
-#### Start Streamlit Analytics Dashboard (Port 8501 - Optional)
-```bash
-streamlit run dashboard.py
+cp .env.example .env               # set APIFY_API_TOKEN and POSTGRES_PASSWORD
+docker compose -f docker-compose.prod.yml up -d --build
 ```
 
----
+Database backups: `sh scripts/backup_db.sh` (keeps the newest 14 dumps in `backups/`), restore with `sh scripts/restore_db.sh <file>`.
 
-## 6. Running Automated Tests
+`scripts/deploy_from_source.sh` and `scripts/deploy_bundle.sh` update a running server in place from a source bundle (backup, copy, health check, automatic rollback) for hosts where the image cannot be rebuilt from git.
 
-Run the complete regression test suite:
-```bash
-python -m unittest discover tests
-```
-Tests verify:
-1. SQLite schema initialization and connection timeout hardening.
-2. SSRF protection against loopback/internal hosts.
-3. Automated email and phone regex extraction.
-4. Corporate domain and company LinkedIn link extraction.
-5. Boundary-expanded collection and database deduplication.
-6. Exported CSV format and categorized headers.
+## Configuration
 
----
+All settings are environment variables; see [.env.example](.env.example) for the full list with defaults. The important ones:
 
-## 7. Production Docker Deployment
-
-Build and run using Docker:
-```bash
-docker-compose up --build
-```
-The FastAPI engine will be exposed on port `8000`.
+| Variable | Purpose |
+|---|---|
+| `APIFY_API_TOKEN` | Apify account used for all fetches (never sent to the browser) |
+| `APIFY_PRICE_PER_COMMENT_USD` | Price on your Apify plan, used for previews and the cost cap |
+| `POSTGRES_PASSWORD` / `DATABASE_URL` | Database |
+| `APP_USERNAME`, `APP_PASSWORD` | Optional sign-in for the whole app |
+| `ADMIN_API_TOKEN` | Optional protection for delete endpoints |

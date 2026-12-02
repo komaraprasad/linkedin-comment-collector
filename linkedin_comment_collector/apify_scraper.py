@@ -4,17 +4,17 @@ Integrates Apify actors (such as harvestapi/linkedin-post-comments or atomus/lin
 to reliably scrape 500+ LinkedIn post comments using managed Apify proxies and actor pools.
 """
 import os
-import re
 import time
 import hashlib
 import logging
 import datetime
 from datetime import timedelta
 from decimal import Decimal
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Callable, List, Dict, Any, Optional, Tuple
 from apify_client import ApifyClient
+from contact_extraction import extract_contact_info
 
-logger = logging.getLogger("leadstream.apify")
+logger = logging.getLogger("commentminer.apify")
 
 
 class ApifyScraperError(RuntimeError):
@@ -152,21 +152,10 @@ class ApifyScraperService:
             or now_str
         )
 
-        # Contact parsing regex (including obfuscated [at] / (dot) emails)
-        email_pattern = r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+'
-        emails = re.findall(email_pattern, comment_text)
-        email = emails[0].rstrip('.,;') if emails else None
-        if not email:
-            obf_pattern = r'([a-zA-Z0-9_.+-]+)\s*(?:@|\[at\]|\(at\)|\sat\s)\s*([a-zA-Z0-9-]+)\s*(?:\.|\(dot\)|\[dot\]|\sdot\s)\s*([a-zA-Z]{2,10})'
-            obf_match = re.search(obf_pattern, comment_text, re.IGNORECASE)
-            if obf_match:
-                email = f"{obf_match.group(1)}@{obf_match.group(2)}.{obf_match.group(3)}".lower()
+        # Contact parsing (shared rules, see contact_extraction.py)
+        email, phone = extract_contact_info(comment_text)
         if not email and isinstance(actor.get("emails"), list) and len(actor["emails"]) > 0:
             email = str(actor["emails"][0]).strip()
-
-        phone_pattern = r'(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}'
-        phones = re.findall(phone_pattern, comment_text)
-        phone = phones[0].strip() if phones else None
 
         # Enriched company details directly from actor
         company_li = None
@@ -194,6 +183,102 @@ class ApifyScraperService:
             "depth": 1 if parent_id else 0
         }
 
+    @staticmethod
+    def _field(obj: Any, *names: str) -> Any:
+        """Reads a field from an apify-client model object or a plain dict (camelCase or snake_case)."""
+        for n in names:
+            v = getattr(obj, n, None)
+            if v is None and isinstance(obj, dict):
+                v = obj.get(n)
+            if v is not None:
+                return getattr(v, "value", v)
+        return None
+
+    @classmethod
+    def normalize_items(
+        cls, items: List[Any], seen_ids: set, now_str: str, start_idx: int = 0
+    ) -> List[Dict[str, Any]]:
+        """Normalizes dataset items (and their nested replies), skipping ids already in seen_ids."""
+        out: List[Dict[str, Any]] = []
+        for offset, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            idx = start_idx + offset
+            parsed_top = cls._parse_single_item(item, idx, now_str)
+            top_id = parsed_top["source_comment_id"]
+            if top_id not in seen_ids:
+                seen_ids.add(top_id)
+                out.append(parsed_top)
+            replies_list = item.get("replies")
+            if isinstance(replies_list, list):
+                for r_idx, reply_item in enumerate(replies_list):
+                    if isinstance(reply_item, dict):
+                        parsed_reply = cls._parse_single_item(reply_item, idx * 1000 + r_idx + 1, now_str, parent_override=top_id)
+                        if parsed_reply["source_comment_id"] not in seen_ids:
+                            seen_ids.add(parsed_reply["source_comment_id"])
+                            out.append(parsed_reply)
+        return out
+
+    @classmethod
+    def _run_streaming(cls, client, actor_id, run_input, limit, max_charge_usd, on_batch) -> Any:
+        """Starts the actor, then every POLL seconds reads new dataset items and hands them to on_batch.
+        Returns the final run object. Aborts the run after 5 minutes."""
+        poll_s = float(os.environ.get("APIFY_POLL_SECONDS") or "2")
+        run = client.actor(actor_id).start(
+            run_input=run_input,
+            max_items=limit,
+            max_total_charge_usd=max_charge_usd,
+            run_timeout=timedelta(minutes=5),
+        )
+        run_id = cls._field(run, "id")
+        dataset_id = cls._field(run, "default_dataset_id", "defaultDatasetId")
+        seen: set = set()
+        offset = 0
+        now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        deadline = time.monotonic() + 330
+        terminal = {"SUCCEEDED", "FAILED", "TIMED-OUT", "TIMED_OUT", "ABORTED"}
+
+        def drain():
+            nonlocal offset
+            if not dataset_id:
+                return
+            while True:
+                page = client.dataset(dataset_id).list_items(offset=offset, limit=1000)
+                items = getattr(page, "items", None)
+                if items is None and isinstance(page, dict):
+                    items = page.get("items", [])
+                items = items or []
+                if not items:
+                    return
+                new = cls.normalize_items(items, seen, now_str, start_idx=offset)
+                offset += len(items)
+                if new:
+                    try:
+                        on_batch(new)
+                    except Exception as exc:  # progress saving must never kill the scrape
+                        logger.warning("apify_on_batch_failed run_id=%s: %s", run_id, exc)
+                if len(items) < 1000:
+                    return
+
+        while True:
+            time.sleep(poll_s)
+            info = client.run(run_id).get() or run
+            run = info
+            status = str(cls._field(info, "status") or "").upper()
+            try:
+                drain()
+            except Exception as exc:
+                logger.warning("apify_partial_fetch_failed run_id=%s: %s", run_id, exc)
+            if status in terminal:
+                drain()
+                return run
+            if time.monotonic() > deadline:
+                try:
+                    client.run(run_id).abort()
+                except Exception as exc:
+                    logger.warning("apify_abort_failed run_id=%s: %s", run_id, exc)
+                raise ApifyScraperError(f"Apify actor run {run_id} exceeded 5.5 minutes and was aborted.", category="ACTOR_TIMEOUT", run_id=run_id)
+
     @classmethod
     def scrape_comments_apify_with_metrics(
         cls,
@@ -201,11 +286,14 @@ class ApifyScraperService:
         api_token: Optional[str] = None,
         actor_id: Optional[str] = None,
         max_comments: Optional[int] = None,
-        job_id: Optional[str] = None
+        job_id: Optional[str] = None,
+        on_batch: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         Calls Apify actor to extract comments and nested replies, returning both normalized comments
         and stage-level execution metrics (actor_run_ms, dataset_fetch_ms, normalization_ms, run_id, status).
+        With on_batch, the run is started asynchronously and on_batch receives newly scraped, normalized
+        comments every few seconds while the actor is still running (so results can be shown early).
         """
         token = (api_token or os.environ.get("APIFY_API_TOKEN") or "").strip()
         if not token:
@@ -222,20 +310,33 @@ class ApifyScraperService:
             "posts": [post_url],
             "scrapeReplies": True,
             "maxItems": effective_limit,
+            # "short" = basic commenter info only. "main" bills an extra $0.002 per profile ("Main profile details")
+            "profileScraperMode": "short",
         }
 
         # Hard spending cap enforced by Apify itself: the run stops once it has charged this much
         price = Decimal(os.environ.get("APIFY_PRICE_PER_COMMENT_USD") or cls.DEFAULT_PRICE_PER_COMMENT_USD)
-        max_charge_usd = max(Decimal("0.01"), price * effective_limit)
+        # Headroom for the actor's start fee and per-event rounding: without it a 50-comment run
+        # capped at exactly $0.10 is aborted before it finishes
+        buffer_pct = Decimal(os.environ.get("APIFY_CHARGE_BUFFER_PCT") or "25")
+        start_fee = Decimal(os.environ.get("APIFY_START_FEE_USD") or "0.02")
+        max_charge_usd = max(Decimal("0.05"), price * effective_limit * (1 + buffer_pct / 100) + start_fee)
 
         t_actor_start = time.monotonic()
         try:
-            run = client.actor(target_actor).call(
-                run_input=run_input,
-                max_items=effective_limit,
-                max_total_charge_usd=max_charge_usd,
-                run_timeout=timedelta(minutes=5)
-            )
+            if on_batch is None:
+                run = client.actor(target_actor).call(
+                    run_input=run_input,
+                    max_items=effective_limit,
+                    max_total_charge_usd=max_charge_usd,
+                    run_timeout=timedelta(minutes=5)
+                )
+            else:
+                run = cls._run_streaming(
+                    client, target_actor, run_input, effective_limit, max_charge_usd, on_batch
+                )
+        except ApifyScraperError:
+            raise
         except Exception as exc:
             err_msg = str(exc)
             category = "ACTOR_CALL_ERROR"
@@ -255,17 +356,23 @@ class ApifyScraperService:
             getattr(run, "id", None)
             or (run.get("id") if isinstance(run, dict) else None)
         )
-        run_status = str(
-            getattr(run, "status", None)
-            or (run.get("status") if isinstance(run, dict) else "UNKNOWN")
-        ).upper()
+        run_status = str(cls._field(run, "status") or "UNKNOWN").upper()
         dataset_id = (
             getattr(run, "default_dataset_id", None)
             or (run.get("defaultDatasetId") if isinstance(run, dict) else None)
             or (run.get("default_dataset_id") if isinstance(run, dict) else None)
         )
 
-        if run_status in ("FAILED", "TIMED-OUT", "TIMED_OUT", "ABORTED"):
+        status_text = str(
+            getattr(run, "status_message", None)
+            or (run.get("statusMessage") if isinstance(run, dict) else "")
+            or ""
+        )
+        # A run stopped at the spending cap has already been charged: keep the comments it collected
+        partial_at_cost_cap = run_status == "ABORTED" and "maximum cost" in status_text.lower() and bool(dataset_id)
+        if partial_at_cost_cap:
+            logger.warning("apify_run_hit_cost_cap run_id=%s cap_usd=%s: keeping partial results", run_id, max_charge_usd)
+        elif run_status in ("FAILED", "TIMED-OUT", "TIMED_OUT", "ABORTED"):
             status_msg = (
                 getattr(run, "status_message", None)
                 or (run.get("statusMessage") if isinstance(run, dict) else None)
@@ -358,6 +465,7 @@ class ApifyScraperService:
             "actor_run_ms": actor_run_ms,
             "dataset_fetch_ms": dataset_fetch_ms,
             "normalization_ms": normalization_ms,
+            "partial": bool(partial_at_cost_cap),
         }
         logger.info(
             "apify_scrape_complete job_id=%s run_id=%s status=%s items=%d top=%d replies=%d actor_ms=%.1f ds_ms=%.1f norm_ms=%.1f",
@@ -372,20 +480,3 @@ class ApifyScraperService:
             normalization_ms
         )
         return normalized_comments, metrics
-
-    @classmethod
-    def scrape_comments_apify(
-        cls,
-        post_url: str,
-        api_token: Optional[str] = None,
-        actor_id: Optional[str] = None,
-        max_comments: Optional[int] = None
-    ) -> List[Dict[str, Any]]:
-        """Backwards-compatible entry point returning normalized comments list."""
-        comments, _ = cls.scrape_comments_apify_with_metrics(
-            post_url=post_url,
-            api_token=api_token,
-            actor_id=actor_id,
-            max_comments=max_comments
-        )
-        return comments

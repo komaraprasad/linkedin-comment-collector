@@ -1,7 +1,7 @@
 """
 Comprehensive Production Verification Suite for LinkedIn Comment Collector
 Tests:
-1. Database Schema & Settings Vault
+1. Database Schema
 2. SSRF Protection & URL Normalization
 3. Contact Information Regex Extraction (Email & Phone)
 4. Comment Collection & Persistence
@@ -12,7 +12,8 @@ import os
 import csv
 import io
 import sqlite3
-from db_manager import init_db, get_setting, set_setting, delete_setting
+from db_manager import init_db
+from contact_extraction import extract_contact_info
 from collector_service import CollectorService, SSRFProtectionError, InvalidURLError
 
 TEST_DB = "test_suite_comments.db"
@@ -41,21 +42,6 @@ class TestProductionCommentCollector(unittest.TestCase):
 
     def setUp(self):
         os.environ["DATABASE_URL"] = ""
-
-    def test_01_settings_vault(self):
-        """Verify internal session cookie vault stores, retrieves, and updates securely."""
-        set_setting("li_at", "test_cookie_value_12345", db_path=TEST_DB)
-        val = get_setting("li_at", db_path=TEST_DB)
-        self.assertEqual(val, "test_cookie_value_12345")
-
-        # Update
-        set_setting("li_at", "updated_cookie_99999", db_path=TEST_DB)
-        val_up = get_setting("li_at", db_path=TEST_DB)
-        self.assertEqual(val_up, "updated_cookie_99999")
-
-        # Delete
-        delete_setting("li_at", db_path=TEST_DB)
-        self.assertIsNone(get_setting("li_at", db_path=TEST_DB))
 
     def test_02_url_normalization_and_ssrf(self):
         """Verify SSRF protections guard against malicious/internal endpoints and redirect chains while allowing valid LinkedIn posts."""
@@ -108,12 +94,12 @@ class TestProductionCommentCollector(unittest.TestCase):
     def test_03_contact_info_extraction(self):
         """Verify automated lead detection for emails and phone numbers."""
         text_with_both = "Please send the report to alex.turner@company.io or call me at +1 (555) 234-5678 for details."
-        email, phone = CollectorService.extract_contact_info(text_with_both)
+        email, phone = extract_contact_info(text_with_both)
         self.assertEqual(email, "alex.turner@company.io")
         self.assertEqual(phone, "+1 (555) 234-5678")
 
         text_none = "Great post, completely agree with the insights shared here!"
-        email_n, phone_n = CollectorService.extract_contact_info(text_none)
+        email_n, phone_n = extract_contact_info(text_none)
         self.assertIsNone(email_n)
         self.assertIsNone(phone_n)
 
@@ -137,7 +123,7 @@ class TestProductionCommentCollector(unittest.TestCase):
         conn.close()
 
         self.assertGreater(len(rows), 0)
-        for name, profile, comment, email, phone in rows:
+        for name, profile, comment, _email, _phone in rows:
             self.assertTrue(name and len(name) > 0, "Name must be present")
             self.assertTrue("linkedin.com/in/" in profile, f"Profile must be a valid LinkedIn in URL: {profile}")
             self.assertTrue(len(comment) > 0, "Comment text must not be empty")
@@ -454,7 +440,8 @@ class TestProductionCommentCollector(unittest.TestCase):
         with patch("apify_scraper.ApifyScraperService.scrape_comments_apify_with_metrics", return_value=(mock_comments, mock_metrics)), \
              patch("company_enrichment.domain_resolves", side_effect=lambda d: "techflow.io" in (d or "")), \
              patch("company_enrichment.fetch_linkedin_company", side_effect=lambda s: li_pages.get(s, ("missing", None, None))), \
-             patch("company_enrichment.linkedin_from_website", return_value=None):
+             patch("company_enrichment.linkedin_from_website", return_value=None),              patch.dict(os.environ, {"ENRICH_BACKGROUND": "1"}),              patch("collector_service._spawn_background", lambda fn, name: fn()):
+            # The full LinkedIn verification runs after the fetch returns (here inline, so it can be asserted)
             res1 = CollectorService.execute_collection_and_persist(
                 db_path=TEST_DB,
                 post_url="https://www.linkedin.com/feed/update/urn:li:activity:7888999000111222333",
@@ -523,7 +510,7 @@ class TestProductionCommentCollector(unittest.TestCase):
             recovered = get_job_status(run_id)
             self.assertEqual(recovered["status"], "COMPLETED")
             self.assertEqual(recovered["result"]["post"]["id"], post_id)
-            self.assertGreater(len(recovered["result"]["comments"]), 0)
+            self.assertGreater(recovered["result"]["total_comments"], 0)
 
             # Verify CSV export
             csv_resp = export_post_csv(post_id=post_id, deduplicate_authors=True, format="csv", contact_only=False, exclude_replies=False, search=None)
@@ -542,7 +529,6 @@ class TestProductionCommentCollector(unittest.TestCase):
         sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
         from unittest.mock import patch, MagicMock
         from apify_scraper import ApifyScraperService
-        import api_server
         from api_server import extract_leads_async, ExtractRequest, JOBS, JOBS_LOCK, wipe_all_posts, delete_post
         from fastapi import HTTPException
 

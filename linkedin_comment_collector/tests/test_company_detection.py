@@ -2,9 +2,8 @@ import unittest
 from unittest.mock import patch
 
 import company_enrichment as ce
-from collector_service import CollectorService
 
-REAL_DOMAINS = {"inspironlabs.com", "stripe.co.uk", "acme.io", "hsbc.com", "chiptekus.com"}
+REAL_DOMAINS = {"acmecorp.com", "stripe.co.uk", "acme.io", "hsbc.com", "chiptekus.com"}
 LINKEDIN_PAGES = {
     "hsbc": ("ok", "HSBC", "http://www.hsbc.com"),
     "tata-consultancy-services": ("ok", "Tata Consultancy Services", "https://www.tcs.com"),
@@ -22,15 +21,19 @@ def fake_fetch(slug):
     return LINKEDIN_PAGES.get(slug, ("missing", None, None))
 
 
+def website(email, comment_text=None):
+    return ce.resolve_company(email=email, comment_text=comment_text)[0]
+
+
 @patch("company_enrichment.linkedin_from_website", return_value=None)
 @patch("company_enrichment.fetch_linkedin_company", side_effect=fake_fetch)
 @patch("company_enrichment.domain_resolves", side_effect=fake_resolves)
 class TestCompanyDetection(unittest.TestCase):
     def test_corporate_email_domain_extraction(self, *_):
-        self.assertEqual(CollectorService.extract_company_website("komara.p@inspironlabs.com"), "https://inspironlabs.com")
-        self.assertEqual(CollectorService.extract_company_website("alex@stripe.co.uk"), "https://stripe.co.uk")
+        self.assertEqual(website("jane.doe@acmecorp.com"), "https://acmecorp.com")
+        self.assertEqual(website("alex@stripe.co.uk"), "https://stripe.co.uk")
         self.assertEqual(
-            CollectorService.extract_company_website(None, "Check our platform at https://acme.io or contact us"),
+            website(None, "Check our platform at https://acme.io or contact us"),
             "https://acme.io",
         )
 
@@ -40,11 +43,11 @@ class TestCompanyDetection(unittest.TestCase):
             self.assertEqual(ce.resolve_company(email=email, headline="DevOps Engineer | AWS"), (None, None), email)
 
     def test_fake_domain_rejected(self, *_):
-        self.assertIsNone(CollectorService.extract_company_website(None, "visit venkydama39.in"))
+        self.assertIsNone(website(None, "visit venkydama39.in"))
 
     def test_no_email_returns_none(self, *_):
-        self.assertIsNone(CollectorService.extract_company_website(None))
-        self.assertIsNone(CollectorService.extract_company_website(""))
+        self.assertIsNone(website(None))
+        self.assertIsNone(website(""))
 
     def test_headline_employer_resolves_verified_company(self, *_):
         self.assertEqual(
@@ -58,7 +61,7 @@ class TestCompanyDetection(unittest.TestCase):
         self.assertEqual(li, "https://www.linkedin.com/company/chiptekus")
 
     def test_missing_linkedin_page_returns_none(self, *_):
-        self.assertIsNone(ce.resolve_company(email="x@inspironlabs.com", headline="Engineer at Nowhere Corp")[1])
+        self.assertIsNone(ce.resolve_company(email="x@acmecorp.com", headline="Engineer at Nowhere Corp")[1])
 
 
 class TestHeadlineParsing(unittest.TestCase):

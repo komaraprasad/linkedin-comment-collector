@@ -4,8 +4,8 @@ Enables transparent connection to cloud PostgreSQL when DATABASE_URL is configur
 """
 import os
 import re
-import datetime
-from typing import Optional, Dict, Any, List
+import time
+from typing import Optional, Any
 
 # PostgreSQL driver (optional import: only used when DATABASE_URL is provided)
 try:
@@ -45,13 +45,13 @@ class UniversalCursor:
     def _adapt_query(self, query: str) -> str:
         if not self._is_pg:
             return query
-        
+
         # 1. Adapt SQLite-specific INSERT OR IGNORE to Postgres ON CONFLICT DO NOTHING
         q = re.sub(r'INSERT\s+OR\s+IGNORE\s+INTO\s+comments\s*\(', 'INSERT INTO comments (', query, flags=re.IGNORECASE)
         if 'INSERT INTO comments (' in q and 'ON CONFLICT' not in q:
             # Append PostgreSQL ON CONFLICT DO NOTHING for comments
             q = q.rstrip('; \t\n\r') + " ON CONFLICT (post_id, source_comment_id) DO NOTHING"
-        
+
         q = re.sub(r'INSERT\s+OR\s+IGNORE\s+INTO\s+posts\s*\(', 'INSERT INTO posts (', q, flags=re.IGNORECASE)
         if 'INSERT INTO posts (' in q and 'ON CONFLICT' not in q:
             q = q.rstrip('; \t\n\r') + " ON CONFLICT (canonical_url) DO NOTHING"
@@ -89,7 +89,7 @@ class UniversalCursor:
         # Skip SQLite-specific pragmas on Postgres
         if self._is_pg and adapted.strip().upper().startswith("PRAGMA"):
             return self
-        
+
         if params is not None:
             self._cur.execute(adapted, params)
         else:
@@ -175,9 +175,19 @@ def get_connection(db_path: str = DEFAULT_SQLITE_FILE) -> UniversalConnection:
     if db_url and is_postgres():
         if not PSYCOPG2_AVAILABLE:
             raise RuntimeError("PostgreSQL connection requested via DATABASE_URL but psycopg2 is not installed.")
-        raw = psycopg2.connect(db_url)
-        return UniversalConnection(raw, is_pg=True)
-    
+        # Retry briefly: the Postgres container may still be starting (boot, restart, or EC2 reboot)
+        attempts = int(os.environ.get("DB_CONNECT_RETRIES", "10"))
+        last_err = None
+        for attempt in range(max(1, attempts)):
+            try:
+                raw = psycopg2.connect(db_url, connect_timeout=10)
+                return UniversalConnection(raw, is_pg=True)
+            except psycopg2.OperationalError as e:
+                last_err = e
+                if attempt < attempts - 1:
+                    time.sleep(min(2 ** attempt, 5))
+        raise last_err
+
     # SQLite fallback
     raw = sqlite3.connect(db_path, timeout=30.0)
     raw.execute("PRAGMA journal_mode=WAL;")
@@ -254,53 +264,13 @@ def init_db(db_path: str = DEFAULT_SQLITE_FILE):
         updated_at TEXT
     )""")
 
-    # 4. Settings Vault Table
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS settings (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    )""")
-
-    # 5. Production Performance B-Tree Indexes
+    # 4. Production Performance B-Tree Indexes
     c.execute("CREATE INDEX IF NOT EXISTS idx_comments_post_id ON comments(post_id);")
     c.execute("CREATE INDEX IF NOT EXISTS idx_comments_email ON comments(email) WHERE email IS NOT NULL;")
     c.execute("CREATE INDEX IF NOT EXISTS idx_comments_reactions ON comments(reaction_count DESC);")
     c.execute("CREATE INDEX IF NOT EXISTS idx_posts_updated_at ON posts(updated_at DESC);")
     c.execute("CREATE INDEX IF NOT EXISTS idx_runs_post_id ON collection_runs(post_id);")
 
-    conn.commit()
-    conn.close()
-
-def get_setting(key: str, default: str = None, db_path: str = DEFAULT_SQLITE_FILE) -> str:
-    """Retrieves a configuration setting by key."""
-    conn = get_connection(db_path)
-    c = conn.cursor()
-    c.execute("SELECT value FROM settings WHERE key = ?", (key,))
-    row = c.fetchone()
-    conn.close()
-    if not row:
-        return default
-    return row["value"] if isinstance(row, dict) else row[0]
-
-def set_setting(key: str, value: str, db_path: str = DEFAULT_SQLITE_FILE):
-    """Stores or updates a configuration setting in the database."""
-    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    conn = get_connection(db_path)
-    c = conn.cursor()
-    c.execute("""
-        INSERT INTO settings (key, value, updated_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-    """, (key, value, now))
-    conn.commit()
-    conn.close()
-
-def delete_setting(key: str, db_path: str = DEFAULT_SQLITE_FILE):
-    """Deletes a configuration setting from the database."""
-    conn = get_connection(db_path)
-    c = conn.cursor()
-    c.execute("DELETE FROM settings WHERE key = ?", (key,))
     conn.commit()
     conn.close()
 
