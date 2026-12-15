@@ -60,21 +60,23 @@ Fetches run as background jobs: the browser starts one with `POST /api/extract/a
 ## Project layout
 
 ```
-linkedin_comment_collector/
-├── api_server.py              FastAPI app: routes, background jobs, CSV export, sign-in
-├── collector_service.py       Fetch pipeline and persistence
-├── apify_scraper.py           Apify client wrapper
-├── company_enrichment.py      Company website / LinkedIn detection
-├── contact_extraction.py      Email and phone parsing
-├── db_manager.py              Database connection and schema
-├── frontend/                  React dashboard (src/App.jsx, src/index.css)
-├── tests/                     Unit and integration tests (no Apify credit used)
-├── scripts/                   Server scripts: database backup/restore, in-place deploy
-├── Dockerfile                 Builds the dashboard and the API into one image
-├── docker-compose.prod.yml    Production: app + PostgreSQL on one host
-├── requirements.txt           Runtime dependencies
-├── requirements-dev.txt       Test and lint tools
-└── .env.example               All settings, with defaults
+├── backend/                       Python API
+│   ├── api_server.py              FastAPI app: routes, background jobs, export, sign-in
+│   ├── collector_service.py       Fetch pipeline and persistence
+│   ├── apify_scraper.py           Apify client wrapper
+│   ├── company_enrichment.py      Company website / LinkedIn detection
+│   ├── contact_extraction.py      Email and phone parsing
+│   ├── db_manager.py              Database connection and schema
+│   ├── requirements.txt           Runtime dependencies
+│   ├── requirements-dev.txt       Test and lint tools
+│   ├── pyproject.toml             pytest and ruff settings
+│   └── tests/                     Unit and integration tests (no Apify credit used)
+├── frontend/                      React dashboard (src/App.jsx, src/index.css)
+├── deploy/
+│   ├── Dockerfile                 Builds the dashboard and the API into one image
+│   ├── docker-compose.prod.yml    Production: app + PostgreSQL on one host
+│   └── scripts/                   Database backup/restore, in-place deploy
+└── .env.example                   All settings, with defaults
 ```
 
 ## Running locally
@@ -82,23 +84,23 @@ linkedin_comment_collector/
 Requirements: Python 3.11+, Node.js 20+.
 
 ```bash
-cd linkedin_comment_collector
 cp .env.example .env              # set APIFY_API_TOKEN
+cd backend
 pip install -r requirements-dev.txt
 uvicorn api_server:app --port 8000
 
-# in a second terminal
+# in a second terminal, from the project root
 cd frontend
 npm ci
 npm run dev                       # http://localhost:3000 (proxies /api to port 8000)
 ```
 
-Without `DATABASE_URL`, data is stored in a local SQLite file (`comments.db`).
+Without `DATABASE_URL`, data is stored in a local SQLite file (`backend/comments.db`).
 
 ## Tests
 
 ```bash
-cd linkedin_comment_collector
+cd backend
 python -m pytest
 ```
 
@@ -106,16 +108,16 @@ The tests mock Apify, so they use no credit. `test_production.py::test_04` reads
 
 ## Production deployment
 
-The production stack is `docker-compose.prod.yml`: the app container (port 80 → 8000) and a PostgreSQL 16 container whose data lives in the `pgdata` volume. Both containers use `restart: always`, so they come back by themselves after the server restarts.
+The production stack is `deploy/docker-compose.prod.yml`: the app container (port 80 → 8000) and a PostgreSQL 16 container whose data lives in the `pgdata` volume. Both containers use `restart: always`, so they come back by themselves after the server restarts. Run from the project root:
 
 ```bash
 cp .env.example .env               # set APIFY_API_TOKEN and POSTGRES_PASSWORD
-docker compose -f docker-compose.prod.yml up -d --build
+docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build
 ```
 
-Database backups: `sh scripts/backup_db.sh` (keeps the newest 14 dumps in `backups/`), restore with `sh scripts/restore_db.sh <file>`.
+Database backups: `sh deploy/scripts/backup_db.sh` (keeps the newest 14 dumps in `backups/`), restore with `sh deploy/scripts/restore_db.sh <file>`.
 
-`scripts/deploy_from_source.sh` and `scripts/deploy_bundle.sh` update a running server in place from a source bundle (backup, copy, health check, automatic rollback) for hosts where the image cannot be rebuilt from git.
+`deploy/scripts/deploy_from_source.sh` and `deploy_bundle.sh` update a running server in place from a source bundle (backup, copy, health check, automatic rollback) for hosts where the image cannot be rebuilt from git.
 
 ## Configuration
 

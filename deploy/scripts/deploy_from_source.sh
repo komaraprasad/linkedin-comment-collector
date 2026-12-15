@@ -1,6 +1,8 @@
 #!/bin/sh
 # Builds the dashboard on the EC2 host (inside a temporary node container) from the updated App.jsx,
 # then runs deploy_bundle.sh with the result. Usage:  sudo sh deploy_from_source.sh /tmp/cm_src.tgz
+# Create the bundle from the project root with:  git archive --format=tgz -o cm_src.tgz HEAD
+# The server folder and the container keep all Python files in one flat folder (no backend/).
 set -e
 SRC_BUNDLE="${1:?Usage: sh deploy_from_source.sh <source bundle .tgz>}"
 APP_DIR=/home/ssm-user/commentminer/linkedin_comment_collector
@@ -20,6 +22,6 @@ docker run --rm -v "$FE":/build -w /build node:20-slim sh -c "npm ci --ignore-sc
 
 mkdir -p "$SRC/frontend"
 rm -rf "$SRC/frontend/dist" && cp -r "$FE/dist" "$SRC/frontend/dist"
-( cd "$SRC" && tar -czf /tmp/cm_built.tgz api_server.py collector_service.py apify_scraper.py company_enrichment.py contact_extraction.py db_manager.py frontend/dist )
+( cp "$SRC"/backend/*.py "$SRC/" && cd "$SRC" && tar -czf /tmp/cm_built.tgz api_server.py collector_service.py apify_scraper.py company_enrichment.py contact_extraction.py db_manager.py frontend/dist )
 cp "$SRC/frontend/src/App.jsx" "$APP_DIR/frontend/src/App.jsx"
-sh "$SRC/scripts/deploy_bundle.sh" /tmp/cm_built.tgz
+sh "$SRC/deploy/scripts/deploy_bundle.sh" /tmp/cm_built.tgz

@@ -1,10 +1,15 @@
 # Production on the AWS EC2 host (t4g = ARM64, so the image is built on the instance itself).
-# Secrets live in .env next to this file on the server (APIFY_API_TOKEN, POSTGRES_PASSWORD, ...), never in git.
-#   docker-compose -f docker-compose.prod.yml up -d --build
+# Secrets live in .env in the project root on the server (APIFY_API_TOKEN, POSTGRES_PASSWORD, ...), never in git.
+# Run from the project root:
+#   docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build
 #
 # The database runs on this same EC2 instance in the "db" container. Its data is kept in the
 # named volume "pgdata", so it survives container rebuilds and restarts.
 # Port 5432 is NOT published: only the app container can reach the database.
+# Fixed names: without them Docker derives the project and volume names from the folder name, and moving
+# this file would start the app with a new, empty database.
+name: linkedin_comment_collector
+
 services:
   db:
     image: postgres:16-alpine
@@ -28,10 +33,12 @@ services:
         max-file: "3"
 
   commentminer:
-    build: .
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     container_name: commentminer_app
     restart: always
-    env_file: .env
+    env_file: ../.env
     environment:
       - PORT=8000
       # Overrides any old Neon DATABASE_URL left in .env
@@ -49,3 +56,4 @@ services:
 
 volumes:
   pgdata:
+    name: linkedin_comment_collector_pgdata

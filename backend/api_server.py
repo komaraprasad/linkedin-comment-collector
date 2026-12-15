@@ -14,10 +14,14 @@ import hmac
 import threading
 from dotenv import load_dotenv
 
-# Load environment variables from .env
-load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
-load_dotenv(os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env.local"))
-load_dotenv(os.path.join(os.path.dirname(__file__), ".env.local"))
+BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_DIR = os.path.dirname(BACKEND_DIR)
+
+# Load environment variables from .env (project root, or next to this file); the first value found wins
+for _env_dir in (BACKEND_DIR, PROJECT_DIR):
+    load_dotenv(os.path.join(_env_dir, ".env"))
+for _env_dir in (PROJECT_DIR, BACKEND_DIR):
+    load_dotenv(os.path.join(_env_dir, ".env.local"))
 
 from fastapi import FastAPI, HTTPException, Query, Response, UploadFile, File, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
@@ -237,7 +241,10 @@ def _client_token(token: Optional[str]) -> Optional[str]:
     APIFY_API_TOKEN is used, so a caller cannot run scrapes on an arbitrary account through this server."""
     return token if os.environ.get("ALLOW_CLIENT_APIFY_TOKEN") == "1" else None
 
-frontend_dist = os.path.join(os.path.dirname(__file__), "frontend", "dist")
+# Built dashboard: next to this file in the Docker image, in the sibling frontend/ folder in the repository
+frontend_dist = os.path.join(BACKEND_DIR, "frontend", "dist")
+if not os.path.isdir(frontend_dist):
+    frontend_dist = os.path.join(PROJECT_DIR, "frontend", "dist")
 if os.path.exists(os.path.join(frontend_dist, "assets")):
     app.mount("/assets", StaticFiles(directory=os.path.join(frontend_dist, "assets")), name="assets")
 

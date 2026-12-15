@@ -1,3 +1,5 @@
+# Build from the project root:  docker build -f deploy/Dockerfile -t commentminer .
+
 # Stage 1: Build modern React frontend
 FROM node:20-slim AS frontend-builder
 WORKDIR /build
@@ -24,11 +26,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install python dependencies (including Apify client and PostgreSQL driver)
-COPY requirements.txt .
+COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy backend application source code
-COPY . .
+COPY backend/ ./
 
 # Copy freshly built modern React 19 bundle from Stage 1 into frontend/dist
 COPY --from=frontend-builder /build/dist ./frontend/dist

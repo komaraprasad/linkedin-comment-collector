@@ -16,11 +16,11 @@ venv/
 *.db-journal
 *.db-wal
 *.db-shm
-linkedin_comment_collector/backups/
+backups/
 
 # Frontend build output and dependencies
 node_modules/
-linkedin_comment_collector/frontend/dist/
+frontend/dist/
 
 # OS / editor
 .DS_Store
